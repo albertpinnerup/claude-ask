@@ -72,6 +72,9 @@ stream_status_label() {
     end' 2>/dev/null | head -n1
 }
 
+# _status_line FRAME ELAPSED LABEL: the visible status text (no CR / clear code).
+_status_line() { printf '  %s  ask · %ss · %s' "$1" "$2" "${3:-searching…}"; }
+
 # transcript_glob ROOT: prints the Claude Code transcript path(s) to search.
 # A specific repo -> that project's encoded-prefix glob (catches its subdir and
 # worktree sessions too). The all-scope root -> the whole projects dir.
@@ -168,7 +171,7 @@ run_query() { # root question transcripts
     esac
     if [ "$show" = 1 ]; then
       fi=$(( (fi + 1) % ${#frames[@]} ))
-      printf '\r\033[2K  %s  ask · %ss · %s' "${frames[fi]}" "$((SECONDS - start))" "${label:-searching…}" >&2
+      printf '\r\033[2K%s' "$(_status_line "${frames[fi]}" "$((SECONDS - start))" "$label")" >&2
     fi
   done < <(cd "$root" && claude -p "$prompt" --model "$ASK_MODEL" \
               --output-format stream-json --verbose \

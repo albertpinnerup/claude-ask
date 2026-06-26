@@ -102,6 +102,14 @@ assert_eq "status: non-assistant event -> empty" \
   "" \
   "$(printf '%s' "$result_evt" | stream_status_label)"
 
+# ---- _status_line ----------------------------------------------------------
+assert_eq "status line: frame + elapsed + label" \
+  '  ⠹  ask · 3s · grep render-block' \
+  "$(_status_line '⠹' 3 'grep render-block')"
+assert_eq "status line: empty label falls back to searching…" \
+  '  ⠋  ask · 0s · searching…' \
+  "$(_status_line '⠋' 0 '')"
+
 # ---- transcript_glob -------------------------------------------------------
 assert_eq "transcripts: repo root -> encoded prefix glob" \
   "$HOME/.claude/projects/-Users-apa-Sites-danbred-theme*" \

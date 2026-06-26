@@ -7,9 +7,17 @@ ask "How did we solve that HubSpot island hydration bug?"
 ```
 
 `ask` launches Claude Code in headless, read-only mode over your code, searches
-it agentically (source + git history + repo docs), and prints a concise answer
-with `file:line` and commit citations. No index, nothing to keep fresh — it
-reads the live working tree every time.
+it agentically, and prints a concise answer with `file:line` and commit
+citations. A live status line shows what it's searching so you're never left
+staring at a blank screen. No index, nothing to keep fresh — it reads the live
+working tree every time.
+
+**Sources searched:** source code, git history, repo docs/READMEs, **and your
+Claude Code conversation transcripts** (`~/.claude/projects/…/*.jsonl`). The
+transcripts are the key bit: they hold the reasoning, dead-ends, and decisions
+that get discussed but never committed — so questions like *"what did we
+conclude about X"* or *"what issues did we run into"* actually get answered.
+Use `--code-only` to skip transcripts when you just want the code.
 
 ## Install
 
@@ -22,7 +30,8 @@ Requires: `claude`, `jq`, `git`, and (for handoff) `muxy`.
 ## Usage
 
 ```
-ask "your question"        # answer + sources
+ask "your question"        # answer + sources (code + git + docs + transcripts)
+ask --code-only "question" # skip conversation transcripts
 ask -a "question"          # force-search all of ~/Sites
 ask --here "question"      # force-search the current repo
 ask --chat                 # continue the last answer in an interactive session

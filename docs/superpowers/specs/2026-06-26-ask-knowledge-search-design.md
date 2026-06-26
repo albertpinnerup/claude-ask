@@ -167,3 +167,29 @@ menu. If stdout is not a TTY (piped), the menu is suppressed entirely.
 
 None blocking. `read-screen`-based verification and reading the running
 session's reply back are deferred as future enhancements.
+
+## Revision 2026-06-26 — status bar + transcripts as a source
+
+Two changes after first use:
+
+1. **Live status bar.** Queries now run with `--output-format stream-json
+   --verbose` instead of `json`. `run_query` reads the event stream and renders
+   a single self-updating status line on stderr (`⠹  ask · 7s · grep
+   render-block`) showing the spinner, elapsed time, and current tool activity
+   (`stream_status_label` maps each `tool_use` event to a short label). The
+   final `result` event yields the answer text and `session_id`. Rendering is
+   gated on `[ -t 2 ]`, so piped/redirected runs stay clean.
+
+2. **Conversation transcripts as a knowledge source.** Code + git + docs miss
+   reasoning that was discussed but never committed (e.g. "we concluded the
+   webfont fix should be deferred"). That knowledge lives in Claude Code
+   transcripts at `~/.claude/projects/<encoded-cwd>/*.jsonl`.
+   `transcript_glob` maps the search root to its encoded-prefix glob (catching
+   the repo's subdir and worktree sessions; the all-scope root maps to the
+   whole `projects/` dir), and the prompt instructs Claude to ripgrep those
+   JSONL files for rationale and distinguish discussed-vs-committed. `--code-only`
+   opts out.
+
+Trade-off accepted: transcripts can contain secrets, but this is the user's own
+machine searching their own data, read-only. Default-on because the missing
+reasoning was the whole point of the tool.

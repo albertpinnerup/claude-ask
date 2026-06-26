@@ -79,6 +79,40 @@ assert_eq "here inside a repo -> repo root" \
 ( cd "$TMP/plain" && resolve_scope here >/dev/null 2>&1 )
 assert_rc "here outside a repo -> non-zero exit" 1 "$?"
 
+# ---- stream_status_label ---------------------------------------------------
+bash_evt='{"type":"assistant","message":{"content":[{"type":"thinking"},{"type":"tool_use","name":"Bash","input":{"command":"git log -S globals.css --oneline","description":"x"}}]}}'
+grep_evt='{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Grep","input":{"pattern":"render-block"}}]}}'
+read_evt='{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"/Users/apa/Sites/x/globals.css"}}]}}'
+text_evt='{"type":"assistant","message":{"content":[{"type":"text","text":"hello"}]}}'
+result_evt='{"type":"result","subtype":"success","result":"done","session_id":"abc"}'
+
+assert_eq "status: Bash -> run + command (truncated)" \
+  "run git log -S globals.css --oneline" \
+  "$(printf '%s' "$bash_evt" | stream_status_label)"
+assert_eq "status: Grep -> grep + pattern" \
+  "grep render-block" \
+  "$(printf '%s' "$grep_evt" | stream_status_label)"
+assert_eq "status: Read -> read + basename" \
+  "read globals.css" \
+  "$(printf '%s' "$read_evt" | stream_status_label)"
+assert_eq "status: text-only event -> empty" \
+  "" \
+  "$(printf '%s' "$text_evt" | stream_status_label)"
+assert_eq "status: non-assistant event -> empty" \
+  "" \
+  "$(printf '%s' "$result_evt" | stream_status_label)"
+
+# ---- transcript_glob -------------------------------------------------------
+assert_eq "transcripts: repo root -> encoded prefix glob" \
+  "$HOME/.claude/projects/-Users-apa-Sites-danbred-theme*" \
+  "$(KNOWLEDGE_ROOT=/Users/apa/Sites transcript_glob /Users/apa/Sites/danbred-theme)"
+assert_eq "transcripts: dots in path become dashes" \
+  "$HOME/.claude/projects/-Users-apa-Sites-projects-kogp*" \
+  "$(KNOWLEDGE_ROOT=/Users/apa/Sites transcript_glob /Users/apa/Sites/projects.kogp)"
+assert_eq "transcripts: all-scope root -> whole projects dir" \
+  "$HOME/.claude/projects" \
+  "$(KNOWLEDGE_ROOT=/Users/apa/Sites transcript_glob /Users/apa/Sites)"
+
 # ---- summary ---------------------------------------------------------------
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

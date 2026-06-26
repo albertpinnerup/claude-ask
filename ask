@@ -56,6 +56,35 @@ build_handoff() {
 # emits `id\ttitle` for panes whose title marks a Claude Code session (✳).
 claude_panes() { awk -F'\t' '$2 ~ /^✳/ { print $1 "\t" $2 }'; }
 
+# stream_status_label: reads one stream-json event on stdin, prints a short
+# human label for the tool it's running (or nothing for non-tool events).
+stream_status_label() {
+  jq -r '
+    if .type != "assistant" then empty
+    else
+      ( .message.content[]? | select(.type=="tool_use") )
+      | .name as $n | (.input // {}) as $i
+      | if   $n=="Grep" then "grep " + ($i.pattern // "")
+        elif $n=="Glob" then "glob " + ($i.pattern // "")
+        elif $n=="Read" then "read " + (($i.file_path // "") | split("/") | last)
+        elif $n=="Bash" then "run "  + (($i.command // "") | .[0:48])
+        else ($n // "") end
+    end' 2>/dev/null | head -n1
+}
+
+# transcript_glob ROOT: prints the Claude Code transcript path(s) to search.
+# A specific repo -> that project's encoded-prefix glob (catches its subdir and
+# worktree sessions too). The all-scope root -> the whole projects dir.
+transcript_glob() {
+  local root="$1" enc
+  if [ "$root" = "$KNOWLEDGE_ROOT" ]; then
+    printf '%s\n' "$HOME/.claude/projects"
+  else
+    enc="$(printf '%s' "$root" | sed 's#[/.]#-#g')"
+    printf '%s\n' "$HOME/.claude/projects/${enc}*"
+  fi
+}
+
 # ---------------------------------------------------------------------------
 # Orchestration
 # ---------------------------------------------------------------------------
@@ -69,12 +98,17 @@ USAGE
   ask --chat                    Continue the last answer here (resumes session)
   ask --send [follow-up]        Hand last answer + follow-up to a running Claude
 
+Searches code, git history, repo docs, AND your Claude Code conversation
+transcripts (past reasoning/decisions that never reached commits). A live
+status line shows what it's searching.
+
 SCOPE
   (default)   in a repo -> that repo; otherwise all of $KNOWLEDGE_ROOT
   -a, --all   force all of $KNOWLEDGE_ROOT
   --here      force the current repo
 
 OPTIONS
+  --code-only skip conversation transcripts (code + git + docs only)
   --pane <id> target a specific muxy pane for --send (skips detection)
   -h, --help  this help
 
@@ -87,22 +121,24 @@ EOF
 _need() { command -v "$1" >/dev/null 2>&1 || { echo "ask: '$1' not found on PATH" >&2; return 1; }; }
 
 query_prompt() {
-  local root="$1" question="$2"
-  cat <<EOF
-You are a personal knowledge-search assistant. Search the code, git history,
-and documentation under: $root
+  local root="$1" question="$2" transcripts="${3:-}"
+  printf '%s\n' "You are a personal knowledge-search assistant. Search the code, git history, and documentation under: $root
 
-Use grep/glob/read and read-only git commands (git log, git grep, git show,
-git diff) to locate evidence. Do not modify anything.
+Use grep/glob/read and read-only git commands (git log, git grep, git show, git diff) to locate evidence. Do not modify anything."
 
+  if [ -n "$transcripts" ]; then
+    printf '%s\n' "
+ALSO search the user's Claude Code conversation transcripts (JSONL) at:
+  $transcripts
+These record past problem-solving sessions — design decisions, dead-ends, bugs hit, and the rationale behind them, which frequently never reached code or commit messages. For questions like \"what did we conclude\", \"what issues did we run into\", or \"why did we do X\", ripgrep these *.jsonl files for the discussion and fold that context into your answer. Make clear what was discussed versus what was actually committed."
+  fi
+
+  printf '%s\n' "
 Answer this question concisely and directly:
 
 $question
 
-Then add a "Sources:" section listing the specific file:line references and any
-relevant commit hashes you drew from, so the reader can jump to the evidence.
-If the answer is not present in these sources, say so plainly.
-EOF
+Then add a \"Sources:\" section listing specific file:line references, commit hashes, and — if you used them — the transcript filename with a short quote, so the reader can jump to the evidence. If the answer is not present in these sources, say so plainly."
 }
 
 save_state() { # question answer session_id root
@@ -111,19 +147,37 @@ save_state() { # question answer session_id root
     '{question:$q, answer:$a, session_id:$sid, root:$root}' >"$STATE_FILE"
 }
 
-run_query() { # root question
-  local root="$1" question="$2" json answer sid
-  _need claude || return 1
-  json="$(cd "$root" && claude -p "$(query_prompt "$root" "$question")" \
-            --model "$ASK_MODEL" \
-            --output-format json \
-            --allowedTools "Read" "Grep" "Glob" "Bash(git:*)" "Bash(rg:*)")" \
-    || { echo "ask: claude query failed" >&2; return 1; }
-  answer="$(printf '%s' "$json" | jq -r '.result // .text // empty')"
-  sid="$(printf '%s' "$json" | jq -r '.session_id // empty')"
-  [ -n "$answer" ] || { echo "ask: empty response" >&2; return 1; }
-  printf '%s\n' "$answer"
-  save_state "$question" "$answer" "$sid" "$root"
+run_query() { # root question transcripts
+  local root="$1" question="$2" transcripts="${3:-}" prompt line typ lbl result="" sid="" label=""
+  _need claude || return 1; _need jq || return 1
+  prompt="$(query_prompt "$root" "$question" "$transcripts")"
+
+  local -a frames=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
+  local fi=0 start=$SECONDS show=0
+  [ -t 2 ] && show=1
+
+  while IFS= read -r line; do
+    typ="$(printf '%s' "$line" | jq -r '.type // empty' 2>/dev/null)"
+    case "$typ" in
+      result)
+        result="$(printf '%s' "$line" | jq -r '.result // empty' 2>/dev/null)"
+        sid="$(printf '%s' "$line" | jq -r '.session_id // empty' 2>/dev/null)" ;;
+      assistant)
+        lbl="$(printf '%s' "$line" | stream_status_label)"
+        [ -n "$lbl" ] && label="$lbl" ;;
+    esac
+    if [ "$show" = 1 ]; then
+      fi=$(( (fi + 1) % ${#frames[@]} ))
+      printf '\r\033[2K  %s  ask · %ss · %s' "${frames[fi]}" "$((SECONDS - start))" "${label:-searching…}" >&2
+    fi
+  done < <(cd "$root" && claude -p "$prompt" --model "$ASK_MODEL" \
+              --output-format stream-json --verbose \
+              --allowedTools "Read" "Grep" "Glob" "Bash(git:*)" "Bash(rg:*)" 2>/dev/null)
+
+  [ "$show" = 1 ] && printf '\r\033[2K' >&2
+  [ -n "$result" ] || { echo "ask: no answer (query failed or returned nothing)" >&2; return 1; }
+  printf '%s\n' "$result"
+  save_state "$question" "$result" "$sid" "$root"
 }
 
 do_chat() {
@@ -191,12 +245,13 @@ post_menu() {
 }
 
 main() {
-  local mode=auto action=query; local -a pos=()
+  local mode=auto action=query code_only=0; local -a pos=()
   export SEND_PANE=""
   while [ $# -gt 0 ]; do
     case "$1" in
       -a|--all) mode=all ;;
       --here)   mode=here ;;
+      --code-only) code_only=1 ;;
       --chat|-i) action=chat ;;
       --send)   action=send ;;
       --pane)   SEND_PANE="${2:-}"; shift ;;
@@ -212,11 +267,12 @@ main() {
     chat) do_chat ;;
     send) do_send "${pos[*]:-}" ;;
     query)
-      local question root
+      local question root transcripts=""
       question="${pos[*]:-}"
       [ -n "$question" ] || { usage >&2; return 2; }
       root="$(resolve_scope "$mode")" || { echo "ask: --here used outside a git repo" >&2; return 1; }
-      run_query "$root" "$question"
+      [ "$code_only" = 1 ] || transcripts="$(transcript_glob "$root")"
+      run_query "$root" "$question" "$transcripts"
       [ -t 0 ] && [ -t 1 ] && post_menu || true
       ;;
   esac

@@ -1,0 +1,225 @@
+#!/usr/bin/env bash
+#
+# ask — personal knowledge search.
+# Launches headless Claude Code read-only over your code, prints a concise
+# answer with citations, and lets you continue the conversation or hand it
+# off to a Claude already running in another muxy pane.
+#
+# Library mode: `ASK_LIB=1 source ask` defines the functions without running
+# main (used by the test suite).
+
+[ "${ASK_LIB:-}" = "1" ] || set -euo pipefail
+
+KNOWLEDGE_ROOT="${KNOWLEDGE_ROOT:-$HOME/Sites}"
+ASK_MODEL="${ASK_MODEL:-sonnet}"
+STATE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/ask"
+STATE_FILE="$STATE_DIR/last.json"
+
+# ---------------------------------------------------------------------------
+# Pure helpers (unit-tested)
+# ---------------------------------------------------------------------------
+
+_repo_root() { git rev-parse --show-toplevel 2>/dev/null; }
+
+# resolve_scope MODE  (auto|all|here) -> prints search root, or returns 1
+resolve_scope() {
+  local mode="$1" root
+  case "$mode" in
+    all)
+      printf '%s\n' "$KNOWLEDGE_ROOT" ;;
+    here)
+      root="$(_repo_root)" || true
+      [ -n "$root" ] || return 1
+      printf '%s\n' "$root" ;;
+    *)  # auto
+      root="$(_repo_root)" || true
+      if [ -n "$root" ]; then printf '%s\n' "$root"
+      else printf '%s\n' "$KNOWLEDGE_ROOT"; fi ;;
+  esac
+}
+
+# collapse newlines/tabs/runs of spaces into single spaces, trim ends
+_oneline() { printf '%s' "$1" | tr '\n\t' '  ' | sed -E 's/  +/ /g; s/^ +//; s/ +$//'; }
+
+# build_handoff QUESTION ANSWER FOLLOWUP -> single-line handoff message
+build_handoff() {
+  local q a f
+  q="$(_oneline "$1")"; a="$(_oneline "$2")"; f="$(_oneline "$3")"
+  if [ -n "$f" ]; then
+    printf 'Earlier I asked: «%s». ask answered: «%s». Follow-up: «%s».\n' "$q" "$a" "$f"
+  else
+    printf 'Earlier I asked: «%s». ask answered: «%s».\n' "$q" "$a"
+  fi
+}
+
+# claude_panes: reads `muxy list-panes` (id\ttitle\tcwd\tactive) on stdin,
+# emits `id\ttitle` for panes whose title marks a Claude Code session (✳).
+claude_panes() { awk -F'\t' '$2 ~ /^✳/ { print $1 "\t" $2 }'; }
+
+# ---------------------------------------------------------------------------
+# Orchestration
+# ---------------------------------------------------------------------------
+
+usage() {
+  cat <<'EOF'
+ask — personal knowledge search
+
+USAGE
+  ask [scope] "your question"   Search code + git history + docs, print answer
+  ask --chat                    Continue the last answer here (resumes session)
+  ask --send [follow-up]        Hand last answer + follow-up to a running Claude
+
+SCOPE
+  (default)   in a repo -> that repo; otherwise all of $KNOWLEDGE_ROOT
+  -a, --all   force all of $KNOWLEDGE_ROOT
+  --here      force the current repo
+
+OPTIONS
+  --pane <id> target a specific muxy pane for --send (skips detection)
+  -h, --help  this help
+
+ENV
+  KNOWLEDGE_ROOT  default search root (default: ~/Sites)
+  ASK_MODEL       model for queries (default: sonnet)
+EOF
+}
+
+_need() { command -v "$1" >/dev/null 2>&1 || { echo "ask: '$1' not found on PATH" >&2; return 1; }; }
+
+query_prompt() {
+  local root="$1" question="$2"
+  cat <<EOF
+You are a personal knowledge-search assistant. Search the code, git history,
+and documentation under: $root
+
+Use grep/glob/read and read-only git commands (git log, git grep, git show,
+git diff) to locate evidence. Do not modify anything.
+
+Answer this question concisely and directly:
+
+$question
+
+Then add a "Sources:" section listing the specific file:line references and any
+relevant commit hashes you drew from, so the reader can jump to the evidence.
+If the answer is not present in these sources, say so plainly.
+EOF
+}
+
+save_state() { # question answer session_id root
+  mkdir -p "$STATE_DIR"
+  jq -n --arg q "$1" --arg a "$2" --arg sid "$3" --arg root "$4" \
+    '{question:$q, answer:$a, session_id:$sid, root:$root}' >"$STATE_FILE"
+}
+
+run_query() { # root question
+  local root="$1" question="$2" json answer sid
+  _need claude || return 1
+  json="$(cd "$root" && claude -p "$(query_prompt "$root" "$question")" \
+            --model "$ASK_MODEL" \
+            --output-format json \
+            --allowedTools "Read" "Grep" "Glob" "Bash(git:*)" "Bash(rg:*)")" \
+    || { echo "ask: claude query failed" >&2; return 1; }
+  answer="$(printf '%s' "$json" | jq -r '.result // .text // empty')"
+  sid="$(printf '%s' "$json" | jq -r '.session_id // empty')"
+  [ -n "$answer" ] || { echo "ask: empty response" >&2; return 1; }
+  printf '%s\n' "$answer"
+  save_state "$question" "$answer" "$sid" "$root"
+}
+
+do_chat() {
+  [ -f "$STATE_FILE" ] || { echo "ask: nothing to continue — run a query first" >&2; return 1; }
+  local sid; sid="$(jq -r '.session_id // empty' "$STATE_FILE")"
+  [ -n "$sid" ] || { echo "ask: no session id recorded for the last answer" >&2; return 1; }
+  _need claude || return 1
+  exec claude --resume "$sid"
+}
+
+# pick_pane "id\ttitle\n..." -> prompts on stderr, prints chosen id on stdout
+pick_pane() {
+  local -a ids=() titles=(); local id title i n
+  while IFS=$'\t' read -r id title; do [ -n "$id" ] && ids+=("$id") && titles+=("$title"); done <<<"$1"
+  for i in "${!ids[@]}"; do printf '  [%d] %s\n' "$((i+1))" "${titles[$i]}" >&2; done
+  printf 'Pane > ' >&2; read -r n || return 1
+  [ "$n" -ge 1 ] 2>/dev/null && [ "$n" -le "${#ids[@]}" ] 2>/dev/null || { echo "ask: invalid choice" >&2; return 1; }
+  printf '%s' "${ids[$((n-1))]}"
+}
+
+do_send() { # followup  [explicit_pane via $SEND_PANE]
+  [ -f "$STATE_FILE" ] || { echo "ask: nothing to send — run a query first" >&2; return 1; }
+  local followup="${1:-}" q a panes count id msg
+  q="$(jq -r '.question' "$STATE_FILE")"; a="$(jq -r '.answer' "$STATE_FILE")"
+  msg="$(build_handoff "$q" "$a" "$followup")"
+
+  if [ -n "${SEND_PANE:-}" ]; then
+    id="$SEND_PANE"
+  else
+    _need muxy || return 1
+    panes="$(muxy list-panes 2>/dev/null | claude_panes || true)"
+    count="$(printf '%s' "$panes" | grep -c . || true)"
+    if [ "$count" -eq 0 ]; then
+      if command -v pbcopy >/dev/null 2>&1; then
+        printf '%s' "$msg" | pbcopy
+        echo "ask: no running Claude pane found — handoff copied to clipboard." >&2
+      else
+        echo "ask: no running Claude pane found." >&2
+      fi
+      return 0
+    elif [ "$count" -eq 1 ]; then
+      id="$(printf '%s' "$panes" | cut -f1)"
+    else
+      id="$(pick_pane "$panes")" || return 1
+    fi
+  fi
+
+  _need muxy || return 1
+  muxy send --pane "$id" "$msg"
+  muxy send-keys --pane "$id" Enter
+  echo "ask: handed off to pane $id" >&2
+}
+
+post_menu() {
+  local panes label choice followup
+  panes="$(muxy list-panes 2>/dev/null | claude_panes || true)"
+  if [ -n "$panes" ]; then label="[2] send to running Claude"; else label="[2] send (clipboard)"; fi
+  printf '\n[1] continue here   %s   [3] done > ' "$label"
+  read -r choice || return 0
+  case "$choice" in
+    1) do_chat ;;
+    2) printf 'Follow-up (optional): '; read -r followup || followup=""; do_send "$followup" ;;
+    *) : ;;
+  esac
+}
+
+main() {
+  local mode=auto action=query; local -a pos=()
+  export SEND_PANE=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -a|--all) mode=all ;;
+      --here)   mode=here ;;
+      --chat|-i) action=chat ;;
+      --send)   action=send ;;
+      --pane)   SEND_PANE="${2:-}"; shift ;;
+      -h|--help) usage; return 0 ;;
+      --) shift; while [ $# -gt 0 ]; do pos+=("$1"); shift; done; break ;;
+      -*) echo "ask: unknown option: $1" >&2; usage >&2; return 2 ;;
+      *)  pos+=("$1") ;;
+    esac
+    shift
+  done
+
+  case "$action" in
+    chat) do_chat ;;
+    send) do_send "${pos[*]:-}" ;;
+    query)
+      local question root
+      question="${pos[*]:-}"
+      [ -n "$question" ] || { usage >&2; return 2; }
+      root="$(resolve_scope "$mode")" || { echo "ask: --here used outside a git repo" >&2; return 1; }
+      run_query "$root" "$question"
+      [ -t 0 ] && [ -t 1 ] && post_menu || true
+      ;;
+  esac
+}
+
+[ "${ASK_LIB:-}" = "1" ] || main "$@"

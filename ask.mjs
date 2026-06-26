@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import {
   FRAMES, buildHandoff, claudePanes, resolveScope, transcriptGlob,
-  statusLabelFromMessage, statusLine, bashReadOnly, queryPrompt,
+  statusLabelFromMessage, statusLine, bashReadOnly, queryPrompt, renderMarkdown,
 } from "./lib.mjs";
 
 const HOME = homedir();
@@ -60,24 +60,38 @@ async function runQuery(root, question, transcripts) {
   const start = Date.now();
   let fi = 0, label = "", sessionId = "", answer = "";
 
-  for await (const msg of query({ prompt, options: opts })) {
-    if (msg.type === "system" && msg.subtype === "init") sessionId = msg.session_id;
-    if (msg.type === "assistant") {
-      for (const b of msg.message.content) if (b.type === "text" && b.text.trim()) answer = b.text;
-      const lbl = statusLabelFromMessage(msg);
-      if (lbl) label = lbl;
-    }
-    if (msg.type === "result" && typeof msg.result === "string" && msg.result.trim()) answer = msg.result;
-    if (show) {
+  // Animate the status line on a timer, decoupled from the (bursty) message
+  // stream, so the spinner stays smooth during multi-second tool runs.
+  let ticker;
+  if (show) {
+    ticker = setInterval(() => {
       fi = (fi + 1) % FRAMES.length;
       const el = Math.floor((Date.now() - start) / 1000);
-      process.stderr.write("\r\x1b[2K" + statusLine(FRAMES[fi], el, label));
-    }
+      const spin = `\x1b[36m${FRAMES[fi]}\x1b[0m`;
+      process.stderr.write("\r\x1b[2K" + statusLine(spin, el, label));
+    }, 80);
   }
-  if (show) process.stderr.write("\r\x1b[2K");
+  try {
+    for await (const msg of query({ prompt, options: opts })) {
+      if (msg.type === "system" && msg.subtype === "init") sessionId = msg.session_id;
+      if (msg.type === "assistant") {
+        for (const b of msg.message.content) if (b.type === "text" && b.text.trim()) answer = b.text;
+        const lbl = statusLabelFromMessage(msg);
+        if (lbl) label = lbl;
+      }
+      if (msg.type === "result" && typeof msg.result === "string" && msg.result.trim()) answer = msg.result;
+    }
+  } finally {
+    if (show) { clearInterval(ticker); process.stderr.write("\r\x1b[2K"); }
+  }
 
   if (!answer) { console.error("ask: no answer (query failed or returned nothing)"); process.exitCode = 1; return; }
-  process.stdout.write(answer + "\n");
+  if (process.stdout.isTTY) {
+    const width = process.stdout.columns || 80;
+    process.stdout.write("\n" + renderMarkdown(answer, { width, color: !process.env.NO_COLOR }));
+  } else {
+    process.stdout.write(answer + "\n"); // raw markdown when piped
+  }
   saveState({ question, answer, session_id: sessionId, root, model: ASK_MODEL });
 }
 

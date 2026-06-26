@@ -9,8 +9,10 @@ ask "How did we solve that HubSpot island hydration bug?"
 `ask` runs the **Claude Agent SDK** read-only over your code — riding your
 **Claude subscription** (no API key needed), the same auth the `claude` CLI
 uses. It searches agentically and prints a concise answer with `file:line` and
-commit citations. A live status line shows what it's searching. No index,
-nothing to keep fresh — it reads the live working tree every time.
+commit citations — rendered as clean terminal markdown (headings, bullets,
+tables, colored code spans). A smooth live status line shows what it's
+searching. No index, nothing to keep fresh — it reads the live working tree
+every time. Output is raw markdown when piped; set `NO_COLOR` to disable styling.
 
 **Sources searched:** source code, git history, repo docs/READMEs, **and your
 Claude Code conversation transcripts** (`~/.claude/projects/…/*.jsonl`). The

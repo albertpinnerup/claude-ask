@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   oneline, buildHandoff, claudePanes, resolveScope, transcriptGlob,
   toolLabel, statusLabelFromMessage, statusLine, bashReadOnly, queryPrompt,
+  inline, renderMarkdown, visibleLen,
 } from "../lib.mjs";
 
 test("buildHandoff with follow-up", () => {
@@ -119,4 +120,39 @@ test("queryPrompt includes root, question, and transcript guidance when given", 
 test("queryPrompt omits transcript guidance when none", () => {
   const p = queryPrompt("/repo", "why X?", "");
   assert.doesNotMatch(p, /conversation transcripts/);
+});
+
+test("visibleLen ignores ANSI", () => {
+  assert.equal(visibleLen("\x1b[1mhi\x1b[0m"), 2);
+});
+test("inline bolds and strips markers", () => {
+  const r = inline("a **b** c");
+  assert.match(r, /\x1b\[1mb\x1b\[0m/);
+  assert.doesNotMatch(r, /\*\*/);
+});
+test("inline colors code and protects its contents", () => {
+  const r = inline("see `a*b*c` here");
+  assert.match(r, /\x1b\[36ma\*b\*c\x1b\[0m/); // asterisks inside code NOT italicized
+});
+test("inline renders links as text + dim url", () => {
+  const r = inline("[docs](http://x)");
+  assert.match(r, /\x1b\[4mdocs\x1b\[0m/);
+  assert.match(r, /http:\/\/x/);
+  assert.doesNotMatch(r, /\]\(/);
+});
+test("inline color=false yields plain text", () => {
+  assert.equal(inline("**x** and `y`", false), "x and y");
+});
+test("renderMarkdown: heading is bold, bullets get •, hr becomes a rule", () => {
+  const out = renderMarkdown("# Title\n\n- one\n- two\n\n---\n", { color: true });
+  assert.match(out, /\x1b\[1mTitle\x1b\[0m/);
+  assert.match(out, /•/);
+  assert.match(out, /─/);
+});
+test("renderMarkdown: table renders aligned with a header separator", () => {
+  const md = "| Source | Detail |\n|---|---|\n| a.js:1 | did X |\n| b.js:2 | did Y |";
+  const out = renderMarkdown(md, { color: false });
+  assert.match(out, /Source/);
+  assert.match(out, /┼/);          // column-separator rule
+  assert.match(out, /a\.js:1/);
 });

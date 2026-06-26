@@ -193,3 +193,44 @@ Two changes after first use:
 Trade-off accepted: transcripts can contain secrets, but this is the user's own
 machine searching their own data, read-only. Default-on because the missing
 reasoning was the whole point of the tool.
+
+## Revision 2026-06-26 — port to Claude Agent SDK (TypeScript/Node)
+
+Re-implemented from bash to a Node ESM CLI on the **Claude Agent SDK**
+(`@anthropic-ai/claude-agent-sdk`). Motivation: the bash version shelled out to
+`claude -p` and parsed `stream-json` by spawning `jq` per event — fragile, and
+running on the 2007-era system bash 3.2. The SDK gives native typed streaming.
+
+Key facts established by empirical verification (the deciding ones were *not*
+obvious and one research source was wrong):
+
+- **Auth:** the Agent SDK rides the user's **Claude subscription OAuth** — the
+  same login the `claude` CLI uses. Verified `query()` runs with **no
+  `ANTHROPIC_API_KEY`** (`apiKeySource=none`). The Anthropic *API* SDK
+  (`@anthropic-ai/sdk`) is the wrong tool — it requires an API key the user
+  doesn't have. This is the load-bearing distinction.
+- **Same engine:** the SDK drives the same claude-code runtime as `claude -p`,
+  so billing/behavior are unchanged from the bash version — the port is a
+  code-quality upgrade (typed streaming, no jq, modern runtime), not a
+  foundational one.
+
+Architecture:
+
+- `lib.mjs` — pure logic (scope resolution, `transcriptGlob`, `claudePanes`,
+  `statusLabelFromMessage`/`statusLine`, `bashReadOnly`, `queryPrompt`),
+  unit-tested with `node --test` (`test/lib.test.mjs`).
+- `ask.mjs` — drives `query({ prompt, options })`. Reads `system/init` for the
+  `session_id`, streams `assistant` messages for the live status bar (tool name
+  + key input), and takes the final `result.result` as the answer.
+- **Read-only enforcement** via a `canUseTool` callback: allow `Read`/`Grep`/
+  `Glob` and Bash only when `bashReadOnly(cmd)` passes (positive allowlist of
+  read-only `git`/`rg`, metachar/`rm`/`sudo` block); `disallowedTools` strips
+  `Write`/`Edit`/`Task`/`WebFetch`/etc. from context. Verified: it refuses to
+  create a file or `touch` a marker.
+- **Transcripts** outside cwd are reachable via `additionalDirectories:
+  [~/.claude/projects]`.
+- `--chat` shells to `claude --resume <session_id>` (same session store); the
+  muxy handoff (`--send`) is unchanged shell-outs.
+
+No build step (plain `.mjs`); the one new cost is an `npm install`
+(`node_modules`, gitignored).
